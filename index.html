@@ -165,6 +165,8 @@
     let currentFilePath = null;
     let currentFileSha = null;
     let currentTitle = '';
+    let currentSource = 'iPhone PWA';
+    let currentSessionId = '';
     let historyLoaded = false;
 
     const getCfg = () => JSON.parse(localStorage.getItem('ai_sync_cfg') || '{}');
@@ -542,6 +544,8 @@
       currentFilePath = null;
       currentFileSha = null;
       currentTitle = '';
+      currentSource = 'iPhone PWA';
+      currentSessionId = '';
       renderPreviews();
       document.getElementById('chat').innerHTML = '';
       setStatus('已開啟新對話');
@@ -832,15 +836,17 @@
         const timeLabel = `20${mShort[1]}-${mShort[2]}-${mShort[3]} ${mShort[4]}:${mShort[5]}`;
         return {
           title: mShort[6] ? mShort[6].replace(/_/g, ' ') : timeLabel,
-          timeLabel
+          timeLabel,
+          sortKey: `20${mShort[1]}${mShort[2]}${mShort[3]}${mShort[4]}${mShort[5]}`
         };
       }
-      const m = fileName.match(/^(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})(\d{2})(?:_(.+))?$/);
-      if (!m) return { title: fileName, timeLabel: '' };
-      const timeLabel = `${m[1]} ${m[2]}:${m[3]}:${m[4]}`;
+      const m = fileName.match(/^(\d{4})-(\d{2})-(\d{2})_(\d{2})(\d{2})(\d{2})(?:_(.+))?$/);
+      if (!m) return { title: fileName, timeLabel: '', sortKey: fileName };
+      const timeLabel = `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}:${m[6]}`;
       return {
-        title: m[5] ? m[5].replace(/_/g, ' ') : timeLabel,
-        timeLabel
+        title: m[7] ? m[7].replace(/_/g, ' ') : timeLabel,
+        timeLabel,
+        sortKey: `${m[1]}${m[2]}${m[3]}${m[4]}${m[5]}`
       };
     }
 
@@ -870,8 +876,14 @@
         if (!res.ok) throw new Error(data.message || `GitHub HTTP ${res.status}`);
 
         const notes = (data.tree || [])
-          .filter(item => item.type === 'blob' && /^mobile-notes\/.*\.md$/i.test(item.path))
-          .sort((a, b) => b.path.localeCompare(a.path));
+          .filter(item => item.type === 'blob' && /^(mobile-notes|pc-notes)\/.*\.md$/i.test(item.path))
+          .map(item => {
+            const isPc = /^pc-notes\//i.test(item.path);
+            const fileName = item.path.split('/').pop().replace(/\.md$/i, '');
+            const info = parseNoteFileName(fileName);
+            return { path: item.path, isPc, info };
+          })
+          .sort((a, b) => b.info.sortKey.localeCompare(a.info.sortKey) || b.path.localeCompare(a.path));
 
         historyLoaded = true;
         if (!notes.length) {
@@ -879,20 +891,21 @@
           return;
         }
 
-        statusEl.textContent = `共 ${notes.length} 筆紀錄（點選可繼續對話）`;
+        const mobileCount = notes.filter(n => !n.isPc).length;
+        const pcCount = notes.filter(n => n.isPc).length;
+        statusEl.textContent = `共 ${notes.length} 筆（📱${mobileCount} / 💻${pcCount}，點選可繼續對話）`;
         for (const note of notes) {
           const btn = document.createElement('button');
           btn.className = 'history-item' + (note.path === currentFilePath ? ' active' : '');
-          const fileName = note.path.split('/').pop().replace(/\.md$/i, '');
-          const info = parseNoteFileName(fileName);
 
           const title = document.createElement('div');
           title.className = 'h-title';
-          title.textContent = info.title;
+          title.textContent = `${note.isPc ? '💻' : '📱'} ${note.info.title}`;
 
           const sub = document.createElement('div');
           sub.className = 'h-path';
-          sub.textContent = info.timeLabel ? `${info.timeLabel}` : note.path;
+          const srcTag = note.isPc ? 'PC Goose' : '手機';
+          sub.textContent = note.info.timeLabel ? `${note.info.timeLabel} · ${srcTag}` : `${note.path}`;
 
           btn.appendChild(title);
           btn.appendChild(sub);
@@ -909,11 +922,25 @@
       const lines = mdText.split(/\r?\n/);
       let current = null;
       let docTitle = '';
+      let docSource = '';
+      let docSessionId = '';
 
       for (const line of lines) {
-        if (!docTitle && /^#\s+(.+)$/.test(line) && !current) {
-          docTitle = line.replace(/^#\s+/, '').trim();
-          continue;
+        if (!current) {
+          if (!docTitle && /^#\s+(.+)$/.test(line)) {
+            docTitle = line.replace(/^#\s+/, '').trim();
+            continue;
+          }
+          const srcMatch = line.match(/^-\s*Source:\s*(.+)$/);
+          if (srcMatch && !docSource) {
+            docSource = srcMatch[1].trim();
+            continue;
+          }
+          const sidMatch = line.match(/^-\s*Session-ID:\s*(\S+)$/);
+          if (sidMatch && !docSessionId) {
+            docSessionId = sidMatch[1].trim();
+            continue;
+          }
         }
         const userMatch = line.match(/^## User\s*$/);
         const asstMatch = line.match(/^## Assistant(?:\s*\((.+)\))?\s*$/);
@@ -932,12 +959,16 @@
       if (!parsed.length && mdText.trim()) {
         return {
           title: docTitle,
+          source: docSource,
+          sessionId: docSessionId,
           messages: [{ role: 'assistant', content: mdText.trim(), model: 'note', imgPaths: [], images: [] }]
         };
       }
 
       return {
         title: docTitle,
+        source: docSource,
+        sessionId: docSessionId,
         messages: parsed.map(item => {
           const raw = item.rawLines.join('\n').trim();
           const imgPaths = [];
@@ -967,7 +998,7 @@
       try {
         const data = await fetchGitHubFile(cfg, path);
         const mdText = base64ToUtf8(data.content || '');
-        const { title: docTitle, messages: parsedMsgs } = parseNoteMarkdown(mdText);
+        const { title: docTitle, source: docSource, sessionId: docSessionId, messages: parsedMsgs } = parseNoteMarkdown(mdText);
         const baseDir = path.slice(0, path.lastIndexOf('/'));
 
         for (const m of parsedMsgs) {
@@ -995,6 +1026,8 @@
         currentFilePath = path;
         currentFileSha = data.sha;
         currentTitle = docTitle || '';
+        currentSource = docSource || (/^pc-notes\//i.test(path) ? 'Goose PC' : 'iPhone PWA');
+        currentSessionId = docSessionId || '';
         renderPreviews();
 
         const chat = document.getElementById('chat');
@@ -1126,6 +1159,7 @@
 
       setStatus('正在同步圖片與筆記至 GitHub...');
       try {
+        const noteDir = currentFilePath.slice(0, currentFilePath.lastIndexOf('/'));
         let imgCounter = 0;
         for (const m of messages) {
           if (!m.images || !m.images.length) continue;
@@ -1133,19 +1167,23 @@
             imgCounter++;
             if (!img.ghPath) {
               const imgFileName = `${dateStr}_${timeStr}_${imgCounter}.jpg`;
-              const fullImgPath = `mobile-notes/${dateStr}/images/${imgFileName}`;
+              const fullImgPath = `${noteDir}/images/${imgFileName}`;
               await uploadGitHubFile(cfg, fullImgPath, img.base64, `sync: mobile image ${imgFileName}`);
               img.ghPath = `./images/${imgFileName}`;
             }
           }
         }
 
-        const mdLines = [
+        const headerLines = [
           `# ${currentTitle}`,
           `- Date: ${dateStr}`,
-          `- Source: iPhone PWA`,
-          `- Updated: ${now.toISOString()}`,
-          '',
+          `- Source: ${currentSource || 'iPhone PWA'}`,
+        ];
+        if (currentSessionId) headerLines.push(`- Session-ID: ${currentSessionId}`);
+        headerLines.push(`- Updated: ${now.toISOString()}`, '');
+
+        const mdLines = [
+          ...headerLines,
           ...messages.map(m => {
             if (m.role === 'user') {
               const imgMd = (m.images || [])
